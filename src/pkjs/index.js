@@ -138,6 +138,61 @@ var STORE = {
   CAR_LOCATION: 'revolver_car_location' // last {lat, lon, ts} seen by Find car (settings "Walk to car")
 };
 
+// Input checks (settings page, watch commands, Lambda responses)
+
+// 17 characters, no I, O or Q (ISO 3779).
+var VIN_RE = /^[A-HJ-NPR-Z0-9]{17}$/;
+// Same characters the Lambda accepts in tokens (URL-safe base64, JWT dots).
+var TOKEN_RE = /^[A-Za-z0-9._~+\/=-]{1,8192}$/;
+var PAIR_CODE_RE = /^[A-Za-z0-9_-]{16,64}$/;
+var ENGINE_MINUTES_MAX = 30;
+
+function normalizeVin(v) {
+  var vin = String(v || '').replace(/\s+/g, '').toUpperCase();
+  return VIN_RE.test(vin) ? vin : null;
+}
+
+function validToken(t) {
+  return typeof t === 'string' && TOKEN_RE.test(t);
+}
+
+// Quick Launch values offered by the settings page (config.json), '' = off.
+var QUICK_ACTIONS = (function () {
+  var values = [];
+  (function walk(items) {
+    items.forEach(function (item) {
+      if (item.items) walk(item.items);
+      if (item.messageKey === 'QUICK_ACTION') {
+        item.options.forEach(function (o) {
+          values.push(o.value);
+        });
+      }
+    });
+  })(clayConfig);
+  return values;
+})();
+
+// "lock", "engine-start:10" → {name, param}, or null if the watch sent something unknown.
+function parseCommand(command) {
+  var colon = command.indexOf(':');
+  var name = colon === -1 ? command : command.substring(0, colon);
+  var param = colon === -1 ? null : command.substring(colon + 1);
+  if (!Object.prototype.hasOwnProperty.call(COMMANDS, name)) return null;
+  if (COMMANDS[name].body) {
+    var minutes = Number(param);
+    if (!(minutes >= 1 && minutes <= ENGINE_MINUTES_MAX && Math.floor(minutes) === minutes)) {
+      return null;
+    }
+  } else if (param !== null) {
+    return null;
+  }
+  return { name: name, param: param };
+}
+
+function vehiclePath(base) {
+  return (base || '') + '/vehicles/' + encodeURIComponent(get(STORE.VIN));
+}
+
 // Storage
 
 function get(key) {
@@ -231,23 +286,29 @@ function refreshToken(cb) {
     var callbacks = refreshQueue;
     refreshQueue = [];
 
-    if (req.status === 200) {
-      var data = JSON.parse(req.responseText);
+    var data = null;
+    try {
+      data = JSON.parse(req.responseText);
+    } catch (e) {}
+
+    if (req.status === 200 && data && validToken(data.access_token)) {
       set(STORE.ACCESS_TOKEN, data.access_token);
-      if (data.refresh_token) {
+      if (validToken(data.refresh_token)) {
         set(STORE.REFRESH_TOKEN, data.refresh_token);
       } else {
         console.log('WARNING: No refresh_token in response!');
       }
-      if (data.expires_in)
-        set(STORE.EXPIRES_AT, String(Math.floor(Date.now() / 1000) + data.expires_in));
-      if (data.vcc_api_key) set(STORE.VCC_API_KEY, data.vcc_api_key);
+      var expiresIn = parseInt(data.expires_in, 10);
+      if (expiresIn > 0) set(STORE.EXPIRES_AT, String(Math.floor(Date.now() / 1000) + expiresIn));
+      if (validToken(data.vcc_api_key)) set(STORE.VCC_API_KEY, data.vcc_api_key);
       console.log('Token refreshed');
       callbacks.forEach(function (callback) {
         callback(true);
       });
     } else {
-      console.log('Refresh failed: ' + req.status + ' ' + req.responseText);
+      // Status and error code only: the body is never logged.
+      console.log('Refresh failed: ' + req.status + ' ' + ((data && data.error) || ''));
+      // A 200 without a usable token is treated like a network error: keep the tokens.
       if (req.status === 400 || req.status === 401) {
         clear(STORE.ACCESS_TOKEN);
         clear(STORE.REFRESH_TOKEN);
@@ -281,7 +342,7 @@ function lambdaPost(body, cb) {
   var req = new XMLHttpRequest();
   req.open('POST', LAMBDA_URL);
   req.setRequestHeader('Content-Type', 'application/x-www-form-urlencoded');
-  req.timeout = 15000; // Lambda cold start takes ~6 s
+  req.timeout = 15000;
   req.onload = function () {
     var data = null;
     try {
@@ -315,7 +376,13 @@ function stopPairing() {
 
 function startPairing(cb) {
   lambdaPost('action=pair_start', function (status, data) {
-    if (status !== 200 || !data || !data.code || !data.secret) {
+    if (
+      status !== 200 ||
+      !data ||
+      !PAIR_CODE_RE.test(String(data.code)) ||
+      typeof data.secret !== 'string' ||
+      !data.secret
+    ) {
       console.log('pair_start failed: ' + status);
       cb(null);
       return;
@@ -351,7 +418,7 @@ function pollPairing() {
         if (current) pollPairing();
         return;
       }
-      if (status === 200 && data && data.access_token) {
+      if (status === 200 && data && validToken(data.access_token)) {
         console.log('Pairing: tokens received');
         saveAuth({
           ACCESS_TOKEN: data.access_token,
@@ -376,10 +443,10 @@ function pollPairing() {
 function saveAuth(data) {
   stopPairing();
   set(STORE.ACCESS_TOKEN, data.ACCESS_TOKEN);
-  if (data.REFRESH_TOKEN) set(STORE.REFRESH_TOKEN, data.REFRESH_TOKEN);
-  if (data.EXPIRES_IN)
-    set(STORE.EXPIRES_AT, String(Math.floor(Date.now() / 1000) + parseInt(data.EXPIRES_IN, 10)));
-  if (data.VCC_API_KEY) set(STORE.VCC_API_KEY, data.VCC_API_KEY);
+  if (validToken(data.REFRESH_TOKEN)) set(STORE.REFRESH_TOKEN, data.REFRESH_TOKEN);
+  var expiresIn = parseInt(data.EXPIRES_IN, 10);
+  if (expiresIn > 0) set(STORE.EXPIRES_AT, String(Math.floor(Date.now() / 1000) + expiresIn));
+  if (validToken(data.VCC_API_KEY)) set(STORE.VCC_API_KEY, data.VCC_API_KEY);
   sendStatus();
 }
 
@@ -459,8 +526,7 @@ function sendResult(text, ok) {
 // Data Fetchers
 
 function fetchVehicleDetails() {
-  var vin = get(STORE.VIN);
-  volvoGet('/vehicles/' + vin, function (resp) {
+  volvoGet(vehiclePath(), function (resp) {
     if (!resp) return;
     var data = resp.data || resp;
     var parts = [];
@@ -475,8 +541,7 @@ function fetchVehicleDetails() {
 }
 
 function fetchAvailableCommands() {
-  var vin = get(STORE.VIN);
-  volvoGet('/vehicles/' + vin + '/commands', function (resp) {
+  volvoGet(vehiclePath() + '/commands', function (resp) {
     if (!resp) return;
     var cmds = (resp.data || []).map(function (c) {
       return c.command.toLowerCase().replace(/_/g, '-').replace('and-', '');
@@ -489,8 +554,7 @@ function fetchAvailableCommands() {
 }
 
 function fetchCommandAccessibility() {
-  var vin = get(STORE.VIN);
-  volvoGet('/vehicles/' + vin + '/command-accessibility', function (resp) {
+  volvoGet(vehiclePath() + '/command-accessibility', function (resp) {
     if (!resp) {
       send({ STATUS_MSG: 'Ready' });
       return;
@@ -513,8 +577,7 @@ function fetchEnergyCapability(cb) {
     return;
   }
   // Not yet known for this VIN — check once and cache (capabilities are static per vehicle)
-  var vin = get(STORE.VIN);
-  volvoGet(ENERGY_API + '/vehicles/' + vin + '/capabilities', function (resp) {
+  volvoGet(vehiclePath(ENERGY_API) + '/capabilities', function (resp) {
     if (!resp) {
       // Couldn't determine (network/endpoint error) — don't cache, retry next launch
       cb(false);
@@ -641,7 +704,7 @@ function scheduleConfirm(e) {
   e.timer = setTimeout(function () {
     e.timer = null;
     var check = CONFIRM_CHECK[e.key];
-    volvoGet('/vehicles/' + get(STORE.VIN) + check.path, function (resp) {
+    volvoGet(vehiclePath() + check.path, function (resp) {
       if (expectation !== e) return;
       var reported = resp && check.read(resp);
       if (reported && reported.value === e.value) {
@@ -661,7 +724,7 @@ function fetchCarStatus() {
 }
 
 function doFetchCarStatus(energyCapable) {
-  var vin = get(STORE.VIN);
+  var car = vehiclePath();
   var data = {
     lock: null, // {value} from readLock / readEngine
     engine: null,
@@ -717,17 +780,17 @@ function doFetchCarStatus(energyCapable) {
     });
   }
 
-  volvoGet('/vehicles/' + vin + '/doors', function (resp) {
+  volvoGet(car + '/doors', function (resp) {
     data.lock = resp && readLock(resp);
     finish();
   });
 
-  volvoGet('/vehicles/' + vin + '/engine-status', function (resp) {
+  volvoGet(car + '/engine-status', function (resp) {
     data.engine = resp && readEngine(resp);
     finish();
   });
 
-  volvoGet('/vehicles/' + vin + '/fuel', function (resp) {
+  volvoGet(car + '/fuel', function (resp) {
     var fuel = field(resp, 'fuelAmount');
     if (fuel && fuel.value !== undefined && fuel.value !== null) {
       var amount = parseFloat(fuel.value);
@@ -736,7 +799,7 @@ function doFetchCarStatus(energyCapable) {
     finish();
   });
 
-  volvoGet('/vehicles/' + vin + '/statistics', function (resp) {
+  volvoGet(car + '/statistics', function (resp) {
     // Current API: distanceToEmptyTank; the published spec still says distanceToEmpty.
     var distanceToEmpty = field(resp, 'distanceToEmptyTank') || field(resp, 'distanceToEmpty');
     if (distanceToEmpty && distanceToEmpty.value !== undefined && distanceToEmpty.value !== null) {
@@ -751,7 +814,7 @@ function doFetchCarStatus(energyCapable) {
 
   // Energy API v2 — battery charge + electric range (full EV / PHEV)
   if (energyCapable)
-    volvoGet(ENERGY_API + '/vehicles/' + vin + '/state', function (resp) {
+    volvoGet(vehiclePath(ENERGY_API) + '/state', function (resp) {
       var batteryLevel = field(resp, 'batteryChargeLevel');
       if (
         batteryLevel &&
@@ -778,7 +841,7 @@ function doFetchCarStatus(energyCapable) {
       finish();
     });
 
-  volvoGet('/vehicles/' + vin + '/windows', function (resp) {
+  volvoGet(car + '/windows', function (resp) {
     var payload = resp && (resp.data || resp);
     if (payload) {
       var openWindows = [];
@@ -866,6 +929,11 @@ function executeCommand(command) {
     sendResult('No API key', false);
     return;
   }
+  if (!parseCommand(command)) {
+    console.log('Unknown command ignored');
+    sendResult('Not supported', false);
+    return;
+  }
   if (!isCommandAvailable(command)) {
     sendResult('Not supported', false);
     return;
@@ -882,21 +950,17 @@ function executeCommand(command) {
 }
 
 function callApi(command, isRetry) {
-  // Parse "path:param" format for commands with body
-  var apiPath = command;
-  var body = '{}';
-  var colonIdx = command.indexOf(':');
-  if (colonIdx !== -1) {
-    apiPath = command.substring(0, colonIdx);
-    var param = command.substring(colonIdx + 1);
-    if (COMMANDS[apiPath] && COMMANDS[apiPath].body) {
-      body = COMMANDS[apiPath].body(param);
-    }
+  // Only names from COMMANDS reach the URL ("path:param" for commands with a body)
+  var parsed = parseCommand(command);
+  if (!parsed) {
+    sendResult('Not supported', false);
+    return;
   }
+  var apiPath = parsed.name;
+  var body = COMMANDS[apiPath].body ? COMMANDS[apiPath].body(parsed.param) : '{}';
 
-  var url = VOLVO_API + '/vehicles/' + get(STORE.VIN) + '/commands/' + apiPath;
+  var url = vehiclePath(VOLVO_API) + '/commands/' + apiPath;
   var sentAt = Date.now();
-  console.log('API: POST ' + url + ' body: ' + body);
 
   var req = new XMLHttpRequest();
   req.open('POST', url);
@@ -905,7 +969,6 @@ function callApi(command, isRetry) {
   req.setRequestHeader('vcc-api-key', get(STORE.VCC_API_KEY));
   req.setRequestHeader('Accept', 'application/json');
   req.onload = function () {
-    console.log('API ' + req.status + ': ' + req.responseText);
     if (req.status >= 200 && req.status < 300) {
       var invoke = '';
       try {
@@ -999,7 +1062,6 @@ function parseCarLocation(resp) {
   var c = data && data.geometry && data.geometry.coordinates;
   if (!c || typeof c[0] !== 'number' || typeof c[1] !== 'number') return null;
   var props = data.properties || {};
-  console.log('Car location properties: ' + JSON.stringify(props));
   var ts = Date.parse(props.timestamp || props.updatedAt || '');
   return { lon: c[0], lat: c[1], ts: isNaN(ts) ? 0 : ts };
 }
@@ -1057,7 +1119,7 @@ function findCarStart() {
   findUpdate(session);
 
   var fetchCar = function () {
-    volvoGet(LOCATION_API + '/vehicles/' + vin + '/location', function (resp, status) {
+    volvoGet(vehiclePath(LOCATION_API) + '/location', function (resp, status) {
       if (findSession !== session) return;
       session.car = resp && parseCarLocation(resp);
       if (session.car) set(STORE.CAR_LOCATION, JSON.stringify(session.car));
@@ -1156,7 +1218,6 @@ Pebble.addEventListener('ready', function () {
 Pebble.addEventListener('appmessage', function (e) {
   var cmd = e.payload.COMMAND || e.payload[String(keys.COMMAND)];
   if (cmd) {
-    console.log('Command: ' + cmd);
     if (cmd === 'find:start') findCarStart();
     else if (cmd === 'find:stop') findCarStop();
     else if (cmd === 'find:phone') findOnPhoneHint();
@@ -1164,7 +1225,11 @@ Pebble.addEventListener('appmessage', function (e) {
   }
 });
 
+// Tokens are accepted from the settings page only while one this app opened is open.
+var settingsOpen = false;
+
 Pebble.addEventListener('showConfiguration', function () {
+  settingsOpen = true;
   // Without a pairing the auth page falls back to the in-webview login.
   startPairing(function (p) {
     clay = buildClay(p ? env.AUTH_URL + '?pair=' + encodeURIComponent(p.code) : env.AUTH_URL);
@@ -1180,27 +1245,38 @@ function settingValue(dict, name) {
 }
 
 Pebble.addEventListener('webviewclosed', function (e) {
+  var wasOpen = settingsOpen;
+  settingsOpen = false;
   if (!e || !e.response) return;
-  console.log('webviewclosed payload: ' + decodeURIComponent(e.response).substring(0, 200));
 
-  // Auth response (from ReVolverAuth)
+  // Auth response (in-webview login on ReVolverAuth)
+  var data = null;
   try {
-    var data = JSON.parse(decodeURIComponent(e.response));
-    if (data && !Array.isArray(data) && data.ACCESS_TOKEN) {
-      saveAuth(data);
-      return;
-    }
+    data = JSON.parse(decodeURIComponent(e.response));
   } catch (ex) {}
+  if (data && !Array.isArray(data) && data.ACCESS_TOKEN !== undefined) {
+    // Kind and size only: the payload holds tokens or the VIN.
+    console.log('webviewclosed: login, ' + e.response.length + ' chars');
+    if (wasOpen && validToken(data.ACCESS_TOKEN)) saveAuth(data);
+    else console.log('Login ignored: ' + (wasOpen ? 'bad token' : 'settings not open'));
+    return;
+  }
+  console.log('webviewclosed: settings, ' + e.response.length + ' chars');
 
   // Clay settings response
   try {
     var dict = clay.getSettings(e.response);
-    var vin = settingValue(dict, 'VIN');
+    var rawVin = settingValue(dict, 'VIN');
+    var vin = rawVin ? normalizeVin(rawVin) : null;
+    if (rawVin && !vin) {
+      console.log('Invalid VIN ignored');
+      sendResult('Invalid VIN', false);
+    }
     if (vin) {
       var oldVin = get(STORE.VIN);
-      set(STORE.VIN, String(vin));
+      set(STORE.VIN, vin);
       // Clear cached car data if VIN changed
-      if (oldVin && oldVin !== String(vin)) {
+      if (oldVin && oldVin !== vin) {
         clear(STORE.CAR_INFO);
         clear(STORE.AVAILABLE_COMMANDS);
         clear(STORE.ENERGY_CAPABLE);
@@ -1212,8 +1288,11 @@ Pebble.addEventListener('webviewclosed', function (e) {
     var quick = settingValue(dict, 'QUICK_ACTION');
     var quickExit = settingValue(dict, 'QUICK_EXIT');
     if (quick !== undefined || quickExit !== undefined) {
+      // Only values the settings page offers; anything else turns Quick Launch off.
+      var action = QUICK_ACTIONS.indexOf(String(quick || '')) !== -1 ? String(quick || '') : '';
+      if (quick && !action) console.log('Unknown quick action ignored');
       // "" can't be sent as an AppMessage string reliably; the watch treats "none" as off.
-      send({ QUICK_ACTION: quick ? String(quick) : 'none', QUICK_EXIT: quickExit ? 1 : 0 });
+      send({ QUICK_ACTION: action || 'none', QUICK_EXIT: quickExit ? 1 : 0 });
     }
     sendStatus();
   } catch (ex) {
