@@ -44,7 +44,8 @@ function load(opts) {
     handler: opts.handler || function () { return [200, '{"data":{}}']; },
     listeners: {},
     sent: [],
-    reqs: []
+    reqs: [],
+    logs: []
   };
   var s = current;
 
@@ -84,10 +85,10 @@ function load(opts) {
   }
 
   s.setSettings = function (v) { s.settings = v; };
-  // Runs a listener with console.log muted, then lets pending XHR callbacks finish.
+  // Runs a listener with console.log captured in s.logs, then lets pending XHR callbacks finish.
   s.fire = function (name, event, rounds) {
     var log = console.log;
-    console.log = function () {};
+    console.log = function () { s.logs.push(Array.prototype.join.call(arguments, ' ')); };
     return Promise.resolve()
       .then(function () { s.listeners[name](event); })
       .then(function () { return tick(rounds || 20); })

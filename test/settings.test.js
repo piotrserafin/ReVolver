@@ -16,9 +16,9 @@ function closeSettings(s, settings) {
 test('VIN from numeric key with {value}; VIN change clears car cache', function () {
   var s = h.load({ store: h.loggedIn({ revolver_car_info: 'XC60' }) });
   var settings = {};
-  settings[K.VIN] = { value: 'VIN2' };
+  settings[K.VIN] = { value: 'YV1ABCDEFGH123456' };
   return closeSettings(s, settings).then(function () {
-    assert.strictEqual(s.store.revolver_vin, 'VIN2');
+    assert.strictEqual(s.store.revolver_vin, 'YV1ABCDEFGH123456');
     assert.ok(!('revolver_car_info' in s.store));
   });
 });
