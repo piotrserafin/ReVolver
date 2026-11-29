@@ -90,7 +90,7 @@ test/
   ci.yml                    - PRs + main: JS tests, dev + prod build, prod .pbw check (7 platforms, no dev URLs)
   deploy-auth.yml           - push to main (auth/**) → sync to ReVolverAuth (GitHub Pages)
   deploy-lambda.yml         - push to main (infra/**) → cdk deploy (no approval)
-  release.yml               - tag v* → pebble build → GitHub release (.pbw)
+  release.yml               - tag v* → pebble build → GitHub release (.pbw); tag must equal "v" + package.json version
 infra/
   lambda/token_exchange.py  - Lambda handler (OAuth proxy)
   lambda/README.md          - Lambda documentation
